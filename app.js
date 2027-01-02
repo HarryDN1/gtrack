@@ -27,17 +27,117 @@ const val=k=>db[k]??'',esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','
 function status(t,w=false){$('state').textContent=t;$('state').className=w?'warn':''}
 function box(k,label,text=false){return '<label>'+label+'<input data-k="'+k+'" '+(text?'maxlength=1000':'type=number min=0 step=any inputmode=decimal')+'></label>'}
 function avg(w){let a=days.map((_,i)=>+val(w+'m'+i+'-0')).filter(v=>v>0);return a.length?(a.reduce((x,y)=>x+y,0)/a.length).toFixed(2)+' kg · '+a.length+' days':'No weights yet'}
+// The schedule determines order. Never treat an unperformed target as a training result.
+const calendar=[];
+for(let w=1;w<=6;w++)for(let d=0;d<4;d++)plan(w,d).forEach((a,i)=>{
+ const [lo,hi]=a.reps.split('–').map(Number), legs=d%2===0&&i>=5, hand=/dumbbell/i.test(a.name),floor=a.name==='Floor crunch';
+ calendar.push({...a,w,d,i,lo,hi,hand,floor,legs,b:w+'-'+d+'-'+i+'-',when:'W'+w+' '+days[[0,1,3,4][d]],
+  reserve:legs?3:[3,3,2,2,2,1][w-1],stepKey:'step-'+a.name.toLowerCase().replaceAll(' ','-')});
+});
+function session(w,d){return calendar.filter(a=>a.w===w&&a.d===d)}
+function match(a){return calendar.filter(t=>t.name===a.name)}
+function next(a){let all=match(a);return all[all.indexOf(a)+1]}
+function step(a){const x=+val(a.stepKey);return x>=.01&&x<=100?Math.round(x*100)/100:a.hand?1:a.floor?1.25:2.5}
+function actual(a){
+ let sets=Array.from({length:a.n},(_,j)=>{
+ let [k,r,e]=[0,1,2].map(f=>String(val(a.b+j+f)).trim());
+ let ok=k!==''&&Number.isFinite(+k)&&+k>=0&&+k<=2000&&Number.isInteger(+r)&&+r>0&&+r<=200&&(e===''||(+e>=0&&+e<=10));
+ return {kg:+k,r:+r,rir:e===''?null:+e,ok,any:!!(k||r||e)}
+ });
+ let flag=val(a.b+'flag');
+ if(a.legs&&sets.length>1&&sets[0].ok&&sets.slice(1).every(s=>!s.any)&&flag==='ok')sets=sets.slice(0,1);
+ return {a,sets,flag,any:sets.some(s=>s.any)||flag==='pain',full:sets.every(s=>s.ok)}
+}
+function previous(a){
+ const all=match(a);return all.slice(0,all.indexOf(a)).reverse().map(actual).filter(x=>x.any&&x.flag!=='skip')
+}
+const roundKg=n=>Math.round(n*100)/100;
+function advise(a){
+ const past=previous(a),last=past[0],inc=step(a),start=Math.round((a.lo+a.hi)/2),fresh=()=>({kg:a.floor?0:null,r:start});
+ let goals=Array.from({length:a.n},fresh);
+ function result(action,why,tone=''){return {action,why,tone,goals,last}}
+ if(!last)return result(a.floor?'Start with bodyweight':'Find your starting weight',a.floor?'Start with bodyweight. Log 0 kg.':'Choose a light load after warming up. Adjust until you finish with about '+a.reserve+' clean reps left.');
+ const rows=last.sets,good=rows.filter(s=>s.ok),more=a.n>rows.length;
+ const ease=s=>s.r<a.lo||s.rir!==null&&s.rir<last.a.reserve;
+ const hold=s=>({kg:s.kg,r:Math.min(s.r,a.hi)});
+ const repeat=()=>goals.map((g,j)=>rows[j]?.ok?hold(rows[j]):good.length?{kg:good.at(-1).kg,r:a.lo}:g);
+ goals=repeat();
+ if(last.flag==='pain'){
+ goals=goals.map(()=>({kg:null,r:null}));
+ return result('Pause and reassess','Symptoms were worse. Skip while irritated. Once back to baseline, restart lighter with a comfortable range. Seek a physio assessment for recurring pain.','care')}
+ if(!last.full&&a.legs)goals=goals.map((g,j)=>rows[j]?.ok?g:{kg:null,r:null});
+ if(!last.full)return result('Hold · incomplete log','Only valid sets carry over. Finish the previous entry or exclude it in its settings. No increase.','care');
+ const hard=rows.some(ease),missing=rows.some(s=>s.rir===null);
+ if(hard){
+ let reduced=false;
+ goals=goals.map((g,j)=>{
+ if(a.legs&&j>=rows.length)return {kg:null,r:null};
+ const s=rows[Math.min(j,rows.length-1)];
+ if(!ease(s))return g;
+ const cut=Math.max(1,last.a.reserve-(s.rir??last.a.reserve));
+ if(s.r-cut>=a.lo)return {kg:s.kg,r:Math.floor(s.r-cut)};
+ if(s.kg>0){reduced=true;return {kg:s.kg<=inc&&!a.floor?null:roundKg(Math.max(0,s.kg-inc)),r:a.lo}}
+ return {kg:0,r:Math.max(1,Math.floor(s.r-cut))}
+ });
+ return result(reduced?'Reduce weight':'Ease back','Below the rep minimum or too close to failure. Reduce effort on the affected sets. Stop early if needed.','care')}
+ if(a.legs&&(last.flag!=='ok'||(more&&past.slice(0,2).filter(x=>x.full&&x.flag==='ok').length<2))){
+ if(more)goals=goals.map((g,j)=>j<rows.length?g:{kg:null,r:null});
+ return result('Check knee response','Confirm the evening and next morning in the previous workout. Keep to one set until two comfortable sessions. No load increase.','care')}
+ if(more)return result('Add a set','Keep previous loads and reps. Start the extra set at the lower end. Increase volume only if recovered.');
+ const top=rows.every(s=>s.r>=a.hi),same=rows.every(s=>s.kg===rows[0].kg);
+ if(top){
+ if(missing)return result('Confirm effort','All sets reached the cap. Add the missing RIR to confirm a weight increase, or repeat at this load.');
+ if(!same)return result('Repeat the loads','The weights differed. Use one consistent working weight before increasing all sets.');
+ const old=rows[0].kg,up=roundKg(old+inc);
+ goals=goals.map(()=>({kg:up,r:a.lo}));
+ return result('Increase weight','Every set reached '+a.hi+' with enough reserve. Try +'+inc+' kg'+(a.hand?' per hand':'')+'. If the jump costs form or reserve, stay at the old load.','up')}
+ // Add one repetition to the lowest eligible set. Ties favour the first set.
+ const candidates=rows.map((s,j)=>({s,j})).filter(({s})=>s.r<a.hi&&(s.rir===null||s.rir>=a.reserve+1)).sort((x,y)=>x.s.r-y.s.r);
+ if(!candidates.length)return result('Hold steady','You were at the effort target. Repeat until you have another clean rep in reserve.');
+ const {s,j}=candidates[0];goals[j].r++;
+ return result('Add one rep','Set '+(j+1)+' has room to progress.'+(s.rir===null?' RIR missing. Only add it if you can keep the target reserve.':' Keep the same weight.'),'up')
+}
+function target(g){return g.r===null?'Skip':(g.kg===null?'Choose kg':g.kg===0?'Bodyweight':g.kg+' kg')+' × '+g.r}
+function record(s){return s?.ok?s.kg+' kg × '+s.r+(s.rir===null?'':' · '+s.rir+' RIR'):'—'}
+function exerciseOptions(a){
+ return '<details class="opts"><summary>Weight increment & session checks</summary><label>Smallest increase in kg'+(a.hand?' per hand':'')+' · shared for this exercise<input data-k="'+a.stepKey+'" inputmode="decimal" type="number" min="0.01" max="100" step="any" placeholder="'+(a.hand?1:a.floor?1.25:2.5)+'"></label><label>Session response<select data-k="'+a.b+'flag"><option value="">'+(a.legs?'Knee check pending':'Normal')+'</option>'+(a.legs?'<option value="ok">Comfortable through next morning</option>':'')+'<option value="pain">Pain or flare-up</option><option value="skip">Exclude · changed exercise or setup</option></select></label></details>'
+}
+function card(a){
+ const id=a.i;
+ let h='<article class="exercise" id="card'+id+'"><h2>'+a.name+'</h2><div class="aim" id="aim'+id+'"></div><p class="cue">'+a.cue+'</p><div class="legend"><span>Set</span><span>'+(a.hand?'kg / hand':a.floor?'Added kg':'kg')+'</span><span>Reps</span><span>RIR</span></div>';
+ for(let j=0;j<a.n;j++){
+ h+='<div class="row"><b>'+(j+1)+'</b>'+['Weight','Reps','RIR'].map((t,k)=>'<input type="number" inputmode="'+(k===1?'numeric':'decimal')+'" min="'+(k===1?1:0)+'" max="'+[2000,200,10][k]+'" step="'+(k===1?1:'any')+'" data-k="'+a.b+j+k+'" aria-label="'+a.name+' set '+(j+1)+' '+t+'">').join('')+'</div>'
+ }
+ return h+'<div class="forecast" id="future'+id+'" aria-live="polite"></div>'+exerciseOptions(a)+box(a.b+'note','Setup or symptoms',true)+'</article>'
+}
+function paint(a){
+ let v=advise(a),old=v.last,t=actual(a),n=next(a),aim=$('aim'+a.i),future=$('future'+a.i);
+ aim.className='aim '+v.tone;
+ aim.innerHTML='<div class="call"><strong>'+v.action+'</strong><span>'+a.rest+'s rest · '+a.reserve+' RIR</span></div><div class="compare"><small>Set</small><small>'+(old?old.a.when:'Previous')+'</small><small>Target</small>'+
+ v.goals.map((g,j)=>'<b>'+(j+1)+'</b><span>'+record(old?.sets[j])+'</span><strong>'+target(g)+'</strong>').join('')+'</div><div class="why">'+v.why+'</div>';
+ let inputs=$('card'+a.i).querySelectorAll('.row input');
+ v.goals.forEach((g,j)=>[g.kg,g.r,g.r===null?null:a.reserve].forEach((x,k)=>inputs[j*3+k].placeholder=x??'–'));
+ $('card'+a.i).classList.toggle('done',t.full);
+ let msg='';
+ if(t.flag==='skip')msg='Excluded from future recommendations.';
+ else if(t.flag==='pain')msg='Pause this exercise until symptoms settle.';
+ else if(t.full&&n){
+ let f=advise(n);
+ msg='<small>Next · '+n.when+' · '+n.reserve+' RIR</small><br><b>'+f.action+'</b><br>'+f.goals.map(target).join(' &nbsp;/&nbsp; ')+'<div class="why">'+f.why+'</div>'
+ }else if(t.full)msg='Final session complete for this exercise.';
+ else if(t.any)msg=t.sets.some(s=>s.any&&!s.ok)?'Enter kg and whole reps for each set. Optional RIR must be 0–10.':'Complete the remaining sets for your next target.';
+ future.hidden=!msg;future.innerHTML=msg;
+}
+
 function render(){let w=+W.value,d=D.selectedIndex,p=w+'-'+d+'-',h='';
 if(d===4){h='<article><h2 id="avg">'+avg(w)+'</h2>Previous · '+(w>1?avg(w-1):'—')+'<p>Morning weight before eating. Measure waist at navel and relaxed arm weekly. Rate knees 0–10 each morning. Log evening flares in session notes.</p>'+tape.map((t,i)=>box(w+'t'+i,t,i===2)).join('')+'</article>'+days.map((t,i)=>'<article><h2>'+t+'</h2><div class="grid">'+metrics.map((m,j)=>box(w+'m'+i+'-'+j,m)).join('')+'</div></article>').join('')}
 else{h='<article>'+box(p+'date','Date and session notes',true)+'</article>';
-plan(w,d).forEach(({name,n,reps,rest,cue,rir},i)=>{let b=p+i+'-',prev=(w-1)+'-'+d+'-'+i+'-',last=[0,1,2].filter(j=>val(prev+j+'1')).map(j=>val(prev+j+'0')+' × '+val(prev+j+'1')).join(' / ');
-h+='<article><small>'+n+' × '+reps+' · '+rest+' s rest · '+rir+' RIR</small><h2>'+name+'</h2>'+cue+(last?'<p>Last week · '+esc(last)+'</p>':'');
-for(let j=0;j<n;j++)h+='<div class="row">'+(j+1)+[name.includes('umbbell')?'kg / hand':name==='Floor crunch'?'Added kg':'kg','Reps','RIR'].map((t,k)=>box(b+j+k,t)).join('')+'</div>';
-h+=box(b+'note','Setup or symptoms',true)+'</article>'})}
-L.innerHTML=h;L.querySelectorAll('input').forEach(x=>x.value=val(x.dataset.k));mark()}
-function mark(){L.querySelectorAll('article').forEach(a=>{let r=[...a.querySelectorAll('.row input')];a.classList.toggle('done',r.length>0&&r.every(x=>x.value!==''))})}
+const current=session(w,d);
+h+=current.map(card).join('')}
+L.innerHTML=h;L.querySelectorAll('[data-k]').forEach(x=>x.value=val(x.dataset.k));if(d!==4)session(w,d).forEach(paint)}
 function change(k,v){db[k]=v;dirty.set(k,v);status('Unsaved…',true);clearTimeout(timer);timer=setTimeout(()=>save(),450)}
-L.oninput=e=>{change(e.target.dataset.k,e.target.value);mark();if($('avg'))$('avg').textContent=avg(+W.value)};
+L.oninput=e=>{const x=e.target,k=x.dataset.k;if(!k)return;change(k,x.value);
+const c=x.closest('.exercise');if(c)paint(session(+W.value,D.selectedIndex)[+c.id.slice(4)]);if($('avg'))$('avg').textContent=avg(+W.value)};
 for(let i=1;i<=6;i++)W.add(new Option('Week '+i,i));
 W.onchange=D.onchange=render;
 async function save(){if(busy)return false;busy=true;try{
@@ -70,8 +170,8 @@ $('github').onclick=async()=>{let {error}=await client.auth.signInWithOAuth({pro
 $('password').onsubmit=async e=>{e.preventDefault();let {error}=await client.auth.signInWithPassword({email:$('email').value.trim(),password:$('pass').value});$('pass').value='';if(error)$('error').textContent='Sign-in failed. Check credentials and connection.';else location.reload()}}
 start().catch(e=>$('error').textContent=e.message);
 function sheet(){
-let rows=[['Week','Day','Exercise','Set','Target reps','Target RIR','Rest s','kg','Reps','RIR','Notes','Session',...metrics,...tape,'Cue']];
-for(let w=1;w<=6;w++)days.forEach((day,i)=>{let d=[0,1,3,4].indexOf(i),p=w+'-'+d+'-';rows.push([w,day,'Daily check',...Array(9).fill(''),...metrics.map((_,j)=>val(w+'m'+i+'-'+j)),...tape.map((_,j)=>i===6?val(w+'t'+j):''),'']);if(d>=0)plan(w,d).forEach((a,k)=>{let b=p+k+'-';for(let j=0;j<a.n;j++)rows.push([w,day,a.name,j+1,a.reps,a.rir,a.rest,...[0,1,2].map(f=>val(b+j+f)),val(b+'note'),val(p+'date'),...Array(9).fill(''),a.cue])})});
+let rows=[['Week','Day','Exercise','Set','Target reps','Target RIR','Rest s','kg','Reps','RIR','Notes','Session',...metrics,...tape,'Cue','Target kg','Decision','Step kg','Response']];
+for(let w=1;w<=6;w++)days.forEach((day,i)=>{let d=[0,1,3,4].indexOf(i),p=w+'-'+d+'-';rows.push([w,day,'Daily check',...Array(9).fill(''),...metrics.map((_,j)=>val(w+'m'+i+'-'+j)),...tape.map((_,j)=>i===6?val(w+'t'+j):''),'','','','','']);if(d>=0)session(w,d).forEach((a,k)=>{let v=advise(a),b=p+k+'-';for(let j=0;j<a.n;j++)rows.push([w,day,a.name,j+1,v.goals[j].r??"Skip",a.reserve,a.rest,...[0,1,2].map(f=>val(b+j+f)),val(b+'note'),val(p+'date'),...Array(9).fill(''),a.cue,v.goals[j].kg??'',v.action,val(a.stepKey),val(b+'flag')])})});
 return rows}
 function csv(){return sheet().map(r=>r.map(x=>'"'+String(x).replace(/^(?=\s*[=+@-])/,"'").replaceAll('"','""')+'"').join(',')).join('\r\n')}
 $('export').onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff',csv()],{type:'text/csv'}));a.download='SummerTraining.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)};
@@ -79,10 +179,10 @@ function parse(t){let rows=[],r=[],s='',quoted=false;for(let i=0;i<t.length;i++)
 function read(t){let rows=parse(t.replace(/^\ufeff/,'').replace(/\r/g,'').trimEnd()+'\n'),ref=sheet(),a=new Map(),idx=-1;
 if(rows.length!==ref.length||rows[0][0]!=='Week')throw Error();
 function add(k,v){if(v)a.set(k,v.slice(0,1000))}
-rows.slice(1).forEach((r,l)=>{let x=ref[l+1];if(r.length!==22||+r[0]!==x[0]||r[1]!==x[1]||r[3]!==String(x[3]))throw Error();
+rows.slice(1).forEach((r,l)=>{let x=ref[l+1];if(r.length!==26||+r[0]!==x[0]||r[1]!==x[1]||r[3]!==String(x[3]))throw Error();
 let w=r[0],i=days.indexOf(r[1]),d=[0,1,3,4].indexOf(i),p=w+'-'+d+'-';
 if(!r[3]){idx=-1;metrics.forEach((_,j)=>add(w+'m'+i+'-'+j,r[12+j]));if(i===6)tape.forEach((_,j)=>add(w+'t'+j,r[18+j]));return}
-if(r[3]==='1')idx++;let b=p+idx+'-';add(p+'date',r[11]);if(r[2]!==x[2]&&/Floor crunch|dumbbell chest press/.test(x[2])||r[2]!==x[2]&&r[2].toLowerCase().includes('curl')&&x[2].includes('umbbell')||r[2]!==x[2]&&/lateral|wrist/i.test(r[2])){if(r.slice(7,11).some(Boolean))add(b+'note',((a.get(b+'note')||r[10])+' '+r[2]+' #'+r[3]+' '+r[7]+' kg × '+r[8]+' RIR '+r[9]).trim());return}
+if(r[3]==='1')idx++;let b=p+idx+'-';add(p+'date',r[11]);add(session(+w,d)[idx].stepKey,r[24]);add(b+'flag',r[25]);if(r[2]!==x[2]&&/Floor crunch|dumbbell chest press/.test(x[2])||r[2]!==x[2]&&r[2].toLowerCase().includes('curl')&&x[2].includes('umbbell')||r[2]!==x[2]&&/lateral|wrist/i.test(r[2])){if(r.slice(7,11).some(Boolean))add(b+'note',((a.get(b+'note')||r[10])+' '+r[2]+' #'+r[3]+' '+r[7]+' kg × '+r[8]+' RIR '+r[9]).trim());return}
 add(b+'note',r[10]);[0,1,2].forEach(f=>add(b+(r[3]-1)+f,r[7+f]))});return a}
 $('restore').onchange=async e=>{let file=e.target.files[0];e.target.value='';if(!file)return;if(Object.values(db).some(Boolean))return alert('Import requires an empty diary.');
 try{let a=read(await file.text());if(a.size&&confirm('Import '+a.size+' filled fields? Previous equipment loads for replaced movements go into notes.')){for(let [k,v] of a)change(k,v);render();await save()}else if(!a.size)alert('No filled entries found.')}catch{alert('Use the original unsorted diary CSV with all rows intact.')}};
